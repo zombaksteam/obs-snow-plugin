@@ -1,0 +1,22 @@
+# Build & distribution artifacts
+build/
+dist/
+*.dll
+*.lib
+*.exp
+*.pdb
+*.obj
+
+# External OBS SDKs (downloaded locally if not using sibling ../dev)
+/obs-studio/
+/obs-studio-33/
+/obs-33/
+/obs-32/
+
+# IDE & OS files
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+.DS_Store
