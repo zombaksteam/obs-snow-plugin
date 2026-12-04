@@ -4,6 +4,10 @@ Native C snowfall source plugin for **OBS Studio 32** and **OBS Studio 33** (Win
 
 Ported from a lightweight HTML5 Canvas/JS snow effect into native `libobs` + GPU sprite rendering (`gs_texrender` + anti-aliased procedural circle texture) with zero Browser Source / WebView overhead.
 
+![Snowfall Source](screenshot_1.png)
+
+![Snowfall Properties](screenshot_2.png)
+
 ## Features
 
 - Native OBS source (`Snowfall` / `Снігопад`) rendered directly on the GPU.
