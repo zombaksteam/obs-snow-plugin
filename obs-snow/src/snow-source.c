@@ -1,3 +1,6 @@
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <util/platform.h>
@@ -10,6 +13,11 @@
 #define SNOW_VERSION "1.0.0"
 #define SNOW_URL "https://github.com/zombaksteam/obs-snow-plugin"
 
+#define SNOW_MIN_WIDTH 16
+#define SNOW_MAX_WIDTH 7680
+#define SNOW_MIN_HEIGHT 16
+#define SNOW_MAX_HEIGHT 4320
+
 #define SNOW_DEFAULT_WIDTH 1920
 #define SNOW_DEFAULT_HEIGHT 1080
 #define SNOW_DEFAULT_COUNT 50
@@ -21,6 +29,13 @@
 #define SNOW_DEFAULT_COLOR 0xCCFFFFFFu
 
 #define SNOW_MAX_COUNT 2000
+#define SNOW_MIN_SPEED 0.0f
+#define SNOW_MAX_SPEED 10.0f
+#define SNOW_MIN_RADIUS_LIMIT 0.5f
+#define SNOW_MAX_RADIUS_LIMIT 30.0f
+#define SNOW_MIN_WIND 0.0f
+#define SNOW_MAX_WIND 20.0f
+
 #define SNOW_TEX_SIZE 64
 #define SNOW_TICK_REF_SEC 0.025f
 #define SNOW_TWO_PI 6.28318530718f
@@ -34,24 +49,27 @@ struct snowflake {
 
 struct snow_source {
 	obs_source_t *source;
+	CRITICAL_SECTION lock;
 
+	/* Protected by lock */
 	uint32_t width;
 	uint32_t height;
 	int count;
+	int initialized_count;
 	float speed;
 	float min_radius;
 	float max_radius;
 	float wind;
 	uint32_t color;
-
-	struct snowflake *flakes;
-	int flakes_capacity;
 	float angle;
 	uint32_t rng_state;
+	bool tex_dirty;
+	struct snowflake flakes[SNOW_MAX_COUNT];
 
+	/* Graphics-thread only */
+	struct snowflake render_flakes[SNOW_MAX_COUNT];
 	gs_texture_t *flake_tex;
 	gs_texrender_t *texrender;
-	bool tex_dirty;
 };
 
 static inline float rand_01(uint32_t *state)
@@ -68,6 +86,8 @@ static inline float rand_01(uint32_t *state)
 
 static inline float clampf(float v, float lo, float hi)
 {
+	if (!isfinite(v))
+		return lo;
 	if (v < lo)
 		return lo;
 	if (v > hi)
@@ -75,7 +95,17 @@ static inline float clampf(float v, float lo, float hi)
 	return v;
 }
 
-static void init_flake(struct snow_source *s, struct snowflake *p)
+static inline long long clampll(long long v, long long lo, long long hi)
+{
+	if (v < lo)
+		return lo;
+	if (v > hi)
+		return hi;
+	return v;
+}
+
+/* Must be called with s->lock held */
+static void init_flake_locked(struct snow_source *s, struct snowflake *p)
 {
 	float w = (float)s->width;
 	float h = (float)s->height;
@@ -90,43 +120,23 @@ static void init_flake(struct snow_source *s, struct snowflake *p)
 	p->d = rand_01(&s->rng_state) * (float)s->count;
 }
 
-static void rebuild_flakes(struct snow_source *s, bool force_reinit)
-{
-	if (s->count < 1)
-		s->count = 1;
-	if (s->count > SNOW_MAX_COUNT)
-		s->count = SNOW_MAX_COUNT;
-
-	if (s->count > s->flakes_capacity) {
-		struct snowflake *new_buf = (struct snowflake *)brealloc(
-			s->flakes, (size_t)s->count * sizeof(struct snowflake));
-		if (!new_buf)
-			return;
-		int old_cap = s->flakes_capacity;
-		s->flakes = new_buf;
-		s->flakes_capacity = s->count;
-		for (int i = old_cap; i < s->count; i++)
-			init_flake(s, &s->flakes[i]);
-	}
-
-	if (force_reinit && s->flakes) {
-		for (int i = 0; i < s->count; i++)
-			init_flake(s, &s->flakes[i]);
-	}
-}
-
-static void rebuild_flake_texture(struct snow_source *s)
+/* Graphics-thread only */
+static void rebuild_flake_texture(struct snow_source *s, uint32_t color)
 {
 	if (s->flake_tex) {
 		gs_texture_destroy(s->flake_tex);
 		s->flake_tex = NULL;
 	}
 
-	uint8_t pixels[SNOW_TEX_SIZE * SNOW_TEX_SIZE * 4];
-	float r_col = (float)(s->color & 0xFFu);
-	float g_col = (float)((s->color >> 8) & 0xFFu);
-	float b_col = (float)((s->color >> 16) & 0xFFu);
-	float a_col = (float)((s->color >> 24) & 0xFFu) / 255.0f;
+	const size_t buf_size = (size_t)SNOW_TEX_SIZE * SNOW_TEX_SIZE * 4;
+	uint8_t *pixels = (uint8_t *)bmalloc(buf_size);
+	if (!pixels)
+		return;
+
+	float r_col = (float)(color & 0xFFu);
+	float g_col = (float)((color >> 8) & 0xFFu);
+	float b_col = (float)((color >> 16) & 0xFFu);
+	float a_col = (float)((color >> 24) & 0xFFu) / 255.0f;
 
 	const float center = ((float)SNOW_TEX_SIZE - 1.0f) * 0.5f;
 	const float radius = center - 1.5f;
@@ -150,7 +160,7 @@ static void rebuild_flake_texture(struct snow_source *s)
 	const uint8_t *data_ptr = pixels;
 	s->flake_tex = gs_texture_create(SNOW_TEX_SIZE, SNOW_TEX_SIZE, GS_RGBA,
 					 1, &data_ptr, 0);
-	s->tex_dirty = false;
+	bfree(pixels);
 }
 
 static const char *snow_get_name(void *unused)
@@ -180,19 +190,21 @@ static obs_properties_t *snow_get_properties(void *data)
 	obs_properties_t *props = obs_properties_create();
 
 	obs_properties_add_int(props, "width", obs_module_text("Width"),
-			       16, 7680, 1);
+			       SNOW_MIN_WIDTH, SNOW_MAX_WIDTH, 1);
 	obs_properties_add_int(props, "height", obs_module_text("Height"),
-			       16, 4320, 1);
+			       SNOW_MIN_HEIGHT, SNOW_MAX_HEIGHT, 1);
 	obs_properties_add_int_slider(props, "count", obs_module_text("Count"),
 				      1, SNOW_MAX_COUNT, 1);
 	obs_properties_add_float_slider(props, "speed", obs_module_text("Speed"),
 					0.1, 5.0, 0.05);
 	obs_properties_add_float_slider(props, "min_radius",
 					obs_module_text("MinRadius"),
-					0.5, 30.0, 0.5);
+					SNOW_MIN_RADIUS_LIMIT,
+					SNOW_MAX_RADIUS_LIMIT, 0.5);
 	obs_properties_add_float_slider(props, "max_radius",
 					obs_module_text("MaxRadius"),
-					0.5, 30.0, 0.5);
+					SNOW_MIN_RADIUS_LIMIT,
+					SNOW_MAX_RADIUS_LIMIT, 0.5);
 	obs_properties_add_float_slider(props, "wind", obs_module_text("Wind"),
 					0.0, 10.0, 0.1);
 	obs_properties_add_color_alpha(props, "color",
@@ -206,26 +218,33 @@ static obs_properties_t *snow_get_properties(void *data)
 static void snow_update(void *data, obs_data_t *settings)
 {
 	struct snow_source *s = (struct snow_source *)data;
+	if (!s || !settings)
+		return;
 
-	uint32_t new_w = (uint32_t)obs_data_get_int(settings, "width");
-	uint32_t new_h = (uint32_t)obs_data_get_int(settings, "height");
-	if (new_w < 16)
-		new_w = 16;
-	if (new_h < 16)
-		new_h = 16;
+	uint32_t new_w = (uint32_t)clampll(
+		obs_data_get_int(settings, "width"),
+		SNOW_MIN_WIDTH, SNOW_MAX_WIDTH);
+	uint32_t new_h = (uint32_t)clampll(
+		obs_data_get_int(settings, "height"),
+		SNOW_MIN_HEIGHT, SNOW_MAX_HEIGHT);
+	int new_count = (int)clampll(
+		obs_data_get_int(settings, "count"), 1, SNOW_MAX_COUNT);
 
-	int new_count = (int)obs_data_get_int(settings, "count");
-	if (new_count < 1)
-		new_count = 1;
-	if (new_count > SNOW_MAX_COUNT)
-		new_count = SNOW_MAX_COUNT;
-
-	float new_min_r = (float)obs_data_get_double(settings, "min_radius");
-	float new_max_r = (float)obs_data_get_double(settings, "max_radius");
-	if (new_min_r < 0.5f)
-		new_min_r = 0.5f;
+	float new_speed = clampf((float)obs_data_get_double(settings, "speed"),
+				 SNOW_MIN_SPEED, SNOW_MAX_SPEED);
+	float new_min_r = clampf(
+		(float)obs_data_get_double(settings, "min_radius"),
+		SNOW_MIN_RADIUS_LIMIT, SNOW_MAX_RADIUS_LIMIT);
+	float new_max_r = clampf(
+		(float)obs_data_get_double(settings, "max_radius"),
+		SNOW_MIN_RADIUS_LIMIT, SNOW_MAX_RADIUS_LIMIT);
 	if (new_max_r < new_min_r)
 		new_max_r = new_min_r;
+	float new_wind = clampf((float)obs_data_get_double(settings, "wind"),
+				SNOW_MIN_WIND, SNOW_MAX_WIND);
+	uint32_t new_color = (uint32_t)obs_data_get_int(settings, "color");
+
+	EnterCriticalSection(&s->lock);
 
 	bool size_changed = (new_w != s->width || new_h != s->height);
 	bool radius_changed = (fabsf(new_min_r - s->min_radius) > 0.001f ||
@@ -234,24 +253,37 @@ static void snow_update(void *data, obs_data_t *settings)
 	s->width = new_w;
 	s->height = new_h;
 	s->count = new_count;
-	s->speed = (float)obs_data_get_double(settings, "speed");
+	s->speed = new_speed;
 	s->min_radius = new_min_r;
 	s->max_radius = new_max_r;
-	s->wind = (float)obs_data_get_double(settings, "wind");
+	s->wind = new_wind;
 
-	uint32_t new_color = (uint32_t)obs_data_get_int(settings, "color");
 	if (new_color != s->color) {
 		s->color = new_color;
 		s->tex_dirty = true;
 	}
 
-	rebuild_flakes(s, size_changed || radius_changed || s->flakes == NULL);
+	if (size_changed || radius_changed || s->initialized_count == 0) {
+		for (int i = 0; i < s->count; i++)
+			init_flake_locked(s, &s->flakes[i]);
+		s->initialized_count = s->count;
+	} else if (s->count > s->initialized_count) {
+		for (int i = s->initialized_count; i < s->count; i++)
+			init_flake_locked(s, &s->flakes[i]);
+		s->initialized_count = s->count;
+	}
+
+	LeaveCriticalSection(&s->lock);
 }
 
 static void *snow_create(obs_data_t *settings, obs_source_t *source)
 {
 	struct snow_source *s =
 		(struct snow_source *)bzalloc(sizeof(struct snow_source));
+	if (!s)
+		return NULL;
+
+	InitializeCriticalSection(&s->lock);
 	s->source = source;
 	s->rng_state = (uint32_t)(os_gettime_ns() ^ (uintptr_t)s);
 	if (s->rng_state == 0)
@@ -283,37 +315,43 @@ static void snow_destroy(void *data)
 	}
 	obs_leave_graphics();
 
-	if (s->flakes) {
-		bfree(s->flakes);
-		s->flakes = NULL;
-	}
+	DeleteCriticalSection(&s->lock);
 	bfree(s);
 }
 
 static void snow_video_tick(void *data, float seconds)
 {
 	struct snow_source *s = (struct snow_source *)data;
-	if (!s->flakes || s->count <= 0)
+	if (!s || !isfinite(seconds) || seconds <= 0.0f)
 		return;
 
-	if (seconds <= 0.0f)
-		return;
 	if (seconds > 0.1f)
 		seconds = 0.1f;
 
+	EnterCriticalSection(&s->lock);
+
+	int count = s->count;
+	if (count <= 0 || count > SNOW_MAX_COUNT) {
+		LeaveCriticalSection(&s->lock);
+		return;
+	}
+
 	float step = (seconds / SNOW_TICK_REF_SEC) * s->speed;
 	s->angle += 0.01f * step;
-	if (s->angle >= SNOW_TWO_PI)
-		s->angle -= SNOW_TWO_PI;
+	if (!isfinite(s->angle))
+		s->angle = 0.0f;
+	else if (s->angle >= SNOW_TWO_PI || s->angle < 0.0f)
+		s->angle = fmodf(s->angle, SNOW_TWO_PI);
 
 	float sin_a = sinf(s->angle);
 	float w = (float)s->width;
 	float h = (float)s->height;
+	float wind = s->wind;
 
-	for (int i = 0; i < s->count; i++) {
+	for (int i = 0; i < count; i++) {
 		struct snowflake *p = &s->flakes[i];
 		p->y += (cosf(s->angle + p->d) + 1.0f + p->r * 0.5f) * step;
-		p->x += (sin_a * s->wind) * step;
+		p->x += (sin_a * wind) * step;
 
 		if (p->x > w + 5.0f || p->x < -5.0f || p->y > h) {
 			if (i % 3 > 0) {
@@ -328,17 +366,41 @@ static void snow_video_tick(void *data, float seconds)
 			}
 		}
 	}
+
+	LeaveCriticalSection(&s->lock);
 }
 
 static void snow_video_render(void *data, gs_effect_t *effect)
 {
 	UNUSED_PARAMETER(effect);
 	struct snow_source *s = (struct snow_source *)data;
-	if (!s->texrender || !s->flakes || s->count <= 0)
+	if (!s || !s->texrender)
 		return;
 
-	if (s->tex_dirty || !s->flake_tex)
-		rebuild_flake_texture(s);
+	uint32_t width, height, color;
+	int count;
+	bool need_tex;
+
+	EnterCriticalSection(&s->lock);
+	width = s->width;
+	height = s->height;
+	count = s->count;
+	color = s->color;
+	need_tex = s->tex_dirty || !s->flake_tex;
+	if (need_tex)
+		s->tex_dirty = false;
+	if (count > SNOW_MAX_COUNT)
+		count = SNOW_MAX_COUNT;
+	if (count > 0)
+		memcpy(s->render_flakes, s->flakes,
+		       (size_t)count * sizeof(struct snowflake));
+	LeaveCriticalSection(&s->lock);
+
+	if (count <= 0 || width == 0 || height == 0)
+		return;
+
+	if (need_tex)
+		rebuild_flake_texture(s, color);
 	if (!s->flake_tex)
 		return;
 
@@ -350,35 +412,34 @@ static void snow_video_render(void *data, gs_effect_t *effect)
 		return;
 
 	gs_texrender_reset(s->texrender);
-	if (gs_texrender_begin(s->texrender, s->width, s->height)) {
-		struct vec4 clear_color = {0};
-		gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
-		gs_ortho(0.0f, (float)s->width, 0.0f, (float)s->height,
-			 -100.0f, 100.0f);
+	if (!gs_texrender_begin(s->texrender, width, height))
+		return;
 
-		gs_blend_state_push();
-		gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+	struct vec4 clear_color = {0};
+	gs_clear(GS_CLEAR_COLOR, &clear_color, 0.0f, 0);
+	gs_ortho(0.0f, (float)width, 0.0f, (float)height, -100.0f, 100.0f);
 
-		gs_effect_set_texture(image_param, s->flake_tex);
-		while (gs_effect_loop(def_effect, "Draw")) {
-			for (int i = 0; i < s->count; i++) {
-				const struct snowflake *p = &s->flakes[i];
-				float diam = p->r * 2.0f;
-				float scale = diam / (float)SNOW_TEX_SIZE;
+	gs_blend_state_push();
+	gs_blend_function(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
 
-				gs_matrix_push();
-				gs_matrix_translate3f(p->x - p->r, p->y - p->r,
-						      0.0f);
-				gs_matrix_scale3f(scale, scale, 1.0f);
-				gs_draw_sprite(s->flake_tex, 0, SNOW_TEX_SIZE,
-					       SNOW_TEX_SIZE);
-				gs_matrix_pop();
-			}
+	gs_effect_set_texture(image_param, s->flake_tex);
+	while (gs_effect_loop(def_effect, "Draw")) {
+		for (int i = 0; i < count; i++) {
+			const struct snowflake *p = &s->render_flakes[i];
+			float diam = p->r * 2.0f;
+			float scale = diam / (float)SNOW_TEX_SIZE;
+
+			gs_matrix_push();
+			gs_matrix_translate3f(p->x - p->r, p->y - p->r, 0.0f);
+			gs_matrix_scale3f(scale, scale, 1.0f);
+			gs_draw_sprite(s->flake_tex, 0, SNOW_TEX_SIZE,
+				       SNOW_TEX_SIZE);
+			gs_matrix_pop();
 		}
-
-		gs_blend_state_pop();
-		gs_texrender_end(s->texrender);
 	}
+
+	gs_blend_state_pop();
+	gs_texrender_end(s->texrender);
 
 	gs_texture_t *out_tex = gs_texrender_get_texture(s->texrender);
 	if (!out_tex)
@@ -389,7 +450,7 @@ static void snow_video_render(void *data, gs_effect_t *effect)
 
 	gs_effect_set_texture(image_param, out_tex);
 	while (gs_effect_loop(def_effect, "Draw")) {
-		gs_draw_sprite(out_tex, 0, s->width, s->height);
+		gs_draw_sprite(out_tex, 0, width, height);
 	}
 
 	gs_blend_state_pop();
@@ -398,13 +459,25 @@ static void snow_video_render(void *data, gs_effect_t *effect)
 static uint32_t snow_get_width(void *data)
 {
 	struct snow_source *s = (struct snow_source *)data;
-	return s->width;
+	if (!s)
+		return 0;
+
+	EnterCriticalSection(&s->lock);
+	uint32_t w = s->width;
+	LeaveCriticalSection(&s->lock);
+	return w;
 }
 
 static uint32_t snow_get_height(void *data)
 {
 	struct snow_source *s = (struct snow_source *)data;
-	return s->height;
+	if (!s)
+		return 0;
+
+	EnterCriticalSection(&s->lock);
+	uint32_t h = s->height;
+	LeaveCriticalSection(&s->lock);
+	return h;
 }
 
 struct obs_source_info snow_source_info = {
