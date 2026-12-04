@@ -1,0 +1,1 @@
+# obs-snow-plugin
